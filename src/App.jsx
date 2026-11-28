@@ -421,10 +421,35 @@ const sb = {
 
   // ── Data ──────────────────────────────────────────────────────────────────
   async getAll(table, userId="") {
+    // Rows can carry large base64 photos, so pulling a whole table in one request can hit
+    // the database statement timeout and (previously) come back as an empty list.
+    // Fetch in small pages, shrink the page on failure, and retry before giving up.
     const filter = userId ? `&user_id=eq.${userId}` : "";
-    const r = await fetch(`${SUPABASE_URL}/rest/v1/${table}?order=created_at.desc${filter}`,{headers:this.h});
-    if(!r.ok) { console.error("getAll failed", table, r.status); return []; }
-    return r.json();
+    const url = `${SUPABASE_URL}/rest/v1/${table}?order=created_at.desc${filter}`;
+    const out = [];
+    let offset = 0, size = 25, fails = 0;
+    this.lastLoadFailed = false;
+    while(true){
+      let ok=false, rows=[];
+      try{
+        const r = await fetch(url,{headers:{...this.h,"Range-Unit":"items","Range":`${offset}-${offset+size-1}`}});
+        if(r.ok || r.status===206){ rows = await r.json(); ok = Array.isArray(rows); }
+        else console.error("getAll failed", table, r.status);
+      }catch(e){ console.error("getAll network", table, e); }
+      if(!ok){
+        if(size>1){ size = Math.max(1,Math.floor(size/3)); continue; }
+        if(++fails<3){ await new Promise(res=>setTimeout(res,400)); continue; }
+        // a single row that will not load: skip it, flag the problem, keep going
+        this.lastLoadFailed = true; offset += 1; fails = 0; size = 5;
+        if(offset>5000) break;
+        continue;
+      }
+      out.push(...rows);
+      if(rows.length<size) break;
+      offset += rows.length;
+      if(size<25) size = Math.min(25,size*2);
+    }
+    return out;
   },
   async upsert(table,obj,onConflict) {
     // onConflict lets a table upsert by a natural key (e.g. "user_id" for members)
