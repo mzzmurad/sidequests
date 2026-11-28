@@ -390,9 +390,11 @@ const sb = {
       body:JSON.stringify({id:crypto.randomUUID(),board_id:boardId,user_id:userId})
     });
   },
-  async getBoardQuests(boardId) {
-    const r = await fetch(`${SUPABASE_URL}/rest/v1/quests?board_id=eq.${boardId}&order=created_at.desc`, {headers:this.h});
-    const d = await r.json(); return Array.isArray(d)?d:[];
+  async getBoardQuests(boardId, light=false) {
+    const sel = light ? `&select=${QUEST_LIGHT_COLS}` : "";
+    let r = await fetch(`${SUPABASE_URL}/rest/v1/quests?board_id=eq.${boardId}&order=created_at.desc${sel}`, {headers:this.h});
+    if(!r.ok && light) r = await fetch(`${SUPABASE_URL}/rest/v1/quests?board_id=eq.${boardId}&order=created_at.desc`, {headers:this.h});
+    const d = await r.json(); return Array.isArray(d)?d.map(x=>light&&!("photo" in x)?{...x,_pl:false}:x):[];
   },
   async getBoardMembers(boardId) {
     const r = await fetch(`${SUPABASE_URL}/rest/v1/board_members?board_id=eq.${boardId}&select=user_id,joined_at`, {headers:this.h});
@@ -420,12 +422,12 @@ const sb = {
   },
 
   // ── Data ──────────────────────────────────────────────────────────────────
-  async getAll(table, userId="") {
+  async getAll(table, userId="", select="") {
     // Rows can carry large base64 photos, so pulling a whole table in one request can hit
     // the database statement timeout and (previously) come back as an empty list.
     // Fetch in small pages, shrink the page on failure, and retry before giving up.
     const filter = userId ? `&user_id=eq.${userId}` : "";
-    const url = `${SUPABASE_URL}/rest/v1/${table}?order=created_at.desc${filter}`;
+    const url = `${SUPABASE_URL}/rest/v1/${table}?order=created_at.desc${filter}${select?`&select=${select}`:""}`;
     const out = [];
     let offset = 0, size = 25, fails = 0;
     this.lastLoadFailed = false;
@@ -434,7 +436,7 @@ const sb = {
       try{
         const r = await fetch(url,{headers:{...this.h,"Range-Unit":"items","Range":`${offset}-${offset+size-1}`}});
         if(r.ok || r.status===206){ rows = await r.json(); ok = Array.isArray(rows); }
-        else console.error("getAll failed", table, r.status);
+        else { console.error("getAll failed", table, r.status); if(r.status===400||r.status===404) return null; }
       }catch(e){ console.error("getAll network", table, e); }
       if(!ok){
         if(size>1){ size = Math.max(1,Math.floor(size/3)); continue; }
@@ -452,6 +454,12 @@ const sb = {
     return out;
   },
   async upsert(table,obj,onConflict) {
+    // quests are loaded without their (large) photos first; never let that placeholder wipe a stored photo
+    if(obj && typeof obj==="object" && "_pl" in obj){
+      const {_pl, ...rest} = obj;
+      obj = rest;
+      if(_pl===false && !obj.photo) delete obj.photo;
+    }
     // onConflict lets a table upsert by a natural key (e.g. "user_id" for members)
     // instead of the row's own id — this is what actually prevents duplicate rows
     // when local state has a stale/missing id.
@@ -523,6 +531,31 @@ const getTitle=(name)=>{
   return TITLES[Math.abs(h>>2)%TITLES.length];
 };
 
+// Shrinks a picked photo before it is stored: phone photos are 3-8 MB, this makes them ~100-250 KB.
+const compressImage = (file, maxDim=1280, quality=0.78) => new Promise((resolve)=>{
+  const fallback = ()=>{ const r=new FileReader(); r.onload=e=>resolve(e.target.result); r.onerror=()=>resolve(null); r.readAsDataURL(file); };
+  if(!file || !file.type || !file.type.startsWith("image/") || /gif|svg/.test(file.type)) return fallback();
+  const url = URL.createObjectURL(file);
+  const img = new Image();
+  img.onload = ()=>{
+    try{
+      let {width:w, height:h} = img;
+      const scale = Math.min(1, maxDim/Math.max(w,h));
+      w = Math.round(w*scale); h = Math.round(h*scale);
+      const canvas = document.createElement("canvas");
+      canvas.width = w; canvas.height = h;
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle="#000"; ctx.fillRect(0,0,w,h); // JPEG has no transparency
+      ctx.drawImage(img,0,0,w,h);
+      const out = canvas.toDataURL("image/jpeg", quality);
+      URL.revokeObjectURL(url);
+      resolve(out);
+    }catch(e){ URL.revokeObjectURL(url); fallback(); }
+  };
+  img.onerror = ()=>{ URL.revokeObjectURL(url); fallback(); };
+  img.src = url;
+});
+
 const timeAgo=(dateString)=>{
   const then = new Date(dateString);
   const diffMs = Date.now() - then.getTime();
@@ -544,6 +577,7 @@ const STATUS_META={
   "On Hold":{color:"#FFD478",glow:"rgba(255,212,120,0.25)",emoji:"⏸"},
   Abandoned:{color:"#FF7878",glow:"rgba(255,120,120,0.25)",emoji:"✗"},
 };
+const QUEST_LIGHT_COLS="id,user_id,board_id,title,description,status,invitees,created_at,location,emoji,completed_at,due_date,started_at,color_index,category,difficulty,is_public";
 const EMPTY_QUEST={id:null,title:"",description:"",status:"Active",invitees:"",created_at:null,location:null,emoji:"",completed_at:null,photo:null,due_date:null,started_at:null,color_index:null,category:null,difficulty:null,is_public:false};
 const EMPTY_MEMBER={id:null,name:"",role:"",note:"",email:"",created_at:null};
 
@@ -1370,9 +1404,8 @@ function QuestCard({quest,members,onEdit,onDelete,index}){
   const handleStepPhoto = (step, e) => {
     const file = e.target.files?.[0];
     if(!file) return;
-    const reader = new FileReader();
-    reader.onload = async(ev)=>{
-      const dataUrl = ev.target.result;
+    compressImage(file).then(async(dataUrl)=>{
+      if(!dataUrl) return;
       setCompletingStepId(step.id);
       const updated = {...step, photo:dataUrl, completed:true, completed_at:step.completed_at||new Date().toISOString()};
       try {
@@ -1380,8 +1413,7 @@ function QuestCard({quest,members,onEdit,onDelete,index}){
         setSteps(prev=>prev.map(s=>s.id===step.id?updated:s));
       } catch(err){ console.error("Step photo failed:", err); }
       setCompletingStepId(null);
-    };
-    reader.readAsDataURL(file);
+    });
   };
 
   return(
@@ -1882,9 +1914,7 @@ function QuestModal({quest,onSave,onClose,friends=[]}){
   // Photo upload
   const handlePhoto=(e)=>{
     const file=e.target.files?.[0]; if(!file) return;
-    const reader=new FileReader();
-    reader.onload=(ev)=>set("photo",ev.target.result);
-    reader.readAsDataURL(file);
+    compressImage(file).then(d=>{ if(d) set("photo",d); });
   };
 
   const inp={width:"100%",background:"rgba(255,255,255,0.04)",border:"1px solid rgba(255,255,255,0.09)",
@@ -2080,11 +2110,9 @@ function QuestModal({quest,onSave,onClose,friends=[]}){
                     <input type="file" accept="image/*" style={{display:"none"}}
                       onChange={e=>{
                         const file=e.target.files?.[0]; if(!file) return;
-                        const reader=new FileReader();
-                        reader.onload=(ev)=>{
-                          setSteps(prev=>prev.map((st,idx)=>idx===i?{...st,photo:ev.target.result}:st));
-                        };
-                        reader.readAsDataURL(file);
+                        compressImage(file).then(d=>{
+                          if(d) setSteps(prev=>prev.map((st,idx)=>idx===i?{...st,photo:d}:st));
+                        });
                       }}/>
                   </label>
 
@@ -3771,11 +3799,12 @@ function FeedPost({ ev, user, reactions, comments, onReact, onComment, onDeleteC
   );
 }
 
+let FEED_CACHE = null; // survives switching tabs, so coming back to the feed is instant
 function ActivityFeedPage({ user, friends, ready=true, onOpenFriend }) {
-  const [events, setEvents]     = useState([]);
-  const [loading, setLoading]   = useState(true);
-  const [reactionsMap, setReactionsMap] = useState({}); // quest_id -> reactions[]
-  const [commentsMap, setCommentsMap]   = useState({}); // quest_id -> comments[]
+  const [events, setEvents]     = useState(FEED_CACHE?.events||[]);
+  const [loading, setLoading]   = useState(!FEED_CACHE);
+  const [reactionsMap, setReactionsMap] = useState(FEED_CACHE?.reactions||{}); // quest_id -> reactions[]
+  const [commentsMap, setCommentsMap]   = useState(FEED_CACHE?.comments||{}); // quest_id -> comments[]
   const [commentsError, setCommentsError] = useState("");
   const [limit, setLimit]       = useState(12);
   const [tick, setTick]         = useState(0);
@@ -3787,8 +3816,12 @@ function ActivityFeedPage({ user, friends, ready=true, onOpenFriend }) {
       setLoading(true);
       try {
         const built = [];
+        const recentCut = Date.now()-45*86400000;
         await Promise.all(friends.map(async(f)=>{
-          const quests = await sb.getFriendPublicQuests(f.user_id).catch(()=>[]);
+          // photo-free list first (fast); photos for the visible posts are filled in below
+          let quests = await sb.getAll("quests", f.user_id, QUEST_LIGHT_COLS).catch(()=>null);
+          if(!Array.isArray(quests)) quests = await sb.getFriendPublicQuests(f.user_id).catch(()=>[]);
+          else quests = quests.filter(q=>q.is_public===true);
           await Promise.all(quests.map(async(q)=>{
             if(q.status==="Completed" && q.completed_at) {
               built.push({ key:`c${q.id}`, type:"quest_complete", friend:f, quest:q, photo:q.photo||null, timestamp:q.completed_at });
@@ -3797,7 +3830,16 @@ function ActivityFeedPage({ user, friends, ready=true, onOpenFriend }) {
             if(startedAt && !(q.status==="Completed" && q.completed_at && dayKeyLocal(startedAt)===dayKeyLocal(q.completed_at))) {
               built.push({ key:`s${q.id}`, type:"quest_start", friend:f, quest:q, photo:null, timestamp:startedAt });
             }
-            const steps = await sb.getQuestSteps(q.id).catch(()=>[]);
+            // old finished quests: skip the step lookups entirely
+            const stale = q.status==="Completed" && q.completed_at && new Date(q.completed_at).getTime()<recentCut;
+            let steps = [];
+            if(!stale){
+              try{
+                const sr = await fetch(`${SUPABASE_URL}/rest/v1/quest_steps?quest_id=eq.${q.id}&order=order_index.asc&select=id,quest_id,title,completed,completed_at,order_index`, {headers:sb.h});
+                steps = sr.ok ? await sr.json() : await sb.getQuestSteps(q.id);
+                if(!Array.isArray(steps)) steps=[];
+              }catch(e){ steps=[]; }
+            }
             steps.filter(s=>s.completed && s.completed_at).forEach(s=>{
               built.push({ key:`p${s.id}`, type:"step", friend:f, quest:q, step:s, photo:s.photo||null, timestamp:s.completed_at,
                 progress:{ done:steps.filter(x=>x.completed).length, total:steps.length } });
@@ -3807,6 +3849,30 @@ function ActivityFeedPage({ user, friends, ready=true, onOpenFriend }) {
         built.sort((a,b)=> new Date(b.timestamp)-new Date(a.timestamp));
         if(cancelled) return;
         setEvents(built);
+        setLoading(false);
+        FEED_CACHE = {events:built, reactions:FEED_CACHE?.reactions||{}, comments:FEED_CACHE?.comments||{}};
+
+        // Fill in photos for the posts at the top of the feed, a few at a time
+        const top = built.slice(0,12).filter(e=>e.type!=="quest_start");
+        let ni=0;
+        const photoWorker = async()=>{
+          while(!cancelled && ni<top.length){
+            const ev = top[ni++];
+            try{
+              const url = ev.type==="step"
+                ? `${SUPABASE_URL}/rest/v1/quest_steps?id=eq.${ev.step.id}&select=photo`
+                : `${SUPABASE_URL}/rest/v1/quests?id=eq.${ev.quest.id}&select=photo`;
+              const pr = await fetch(url,{headers:sb.h});
+              if(!pr.ok) continue;
+              const ph = (await pr.json())[0]?.photo;
+              if(ph && !cancelled){
+                ev.photo = ph;
+                setEvents(prev=>prev.map(x=>x.key===ev.key?{...x,photo:ph}:x));
+              }
+            }catch(e){}
+          }
+        };
+        Promise.all([photoWorker(),photoWorker(),photoWorker()]); // runs in the background
 
         // Reactions + comments for the quests in the feed (small rows, fetched in bulk)
         const ids = [...new Set(built.map(e=>e.quest.id))];
@@ -3817,7 +3883,7 @@ function ActivityFeedPage({ user, friends, ready=true, onOpenFriend }) {
             const rd = await rr.json();
             if(!cancelled && Array.isArray(rd)){
               const m={}; rd.forEach(r=>{ (m[r.quest_id]=m[r.quest_id]||[]).push(r); });
-              setReactionsMap(m);
+              setReactionsMap(m); if(FEED_CACHE) FEED_CACHE.reactions=m;
             }
           }catch(e){}
           try{
@@ -3826,7 +3892,7 @@ function ActivityFeedPage({ user, friends, ready=true, onOpenFriend }) {
             if(!cancelled){
               if(Array.isArray(cd)){
                 const m={}; cd.forEach(c=>{ (m[c.quest_id]=m[c.quest_id]||[]).push(c); });
-                setCommentsMap(m); setCommentsError("");
+                setCommentsMap(m); setCommentsError(""); if(FEED_CACHE) FEED_CACHE.comments=m;
               } else setCommentsError("Comments aren't set up yet.");
             }
           }catch(e){}
@@ -4541,9 +4607,8 @@ function ProfilePage({ user, quests, onSignOut, onNameChange, onPhotoChange }) {
     const file = e.target.files?.[0];
     if(!file) return;
     setUploadingPhoto(true);
-    const reader = new FileReader();
-    reader.onload = async(ev) => {
-      const dataUrl = ev.target.result;
+    compressImage(file, 512, 0.8).then(async(dataUrl) => {
+      if(!dataUrl){ setUploadingPhoto(false); return; }
       setPhoto(dataUrl);
       try {
         await sb.upsert("members",{
@@ -4559,8 +4624,7 @@ function ProfilePage({ user, quests, onSignOut, onNameChange, onPhotoChange }) {
         onPhotoChange&&onPhotoChange(dataUrl);
       } catch(e){ console.error(e); }
       setUploadingPhoto(false);
-    };
-    reader.readAsDataURL(file);
+    });
   };
 
   const removePhoto = async() => {
@@ -6252,9 +6316,7 @@ function MemoryForm({ initial, date, onSave }) {
     const files = Array.from(e.target.files||[]);
     if(!files.length) return;
     files.forEach(f=>{
-      const r=new FileReader();
-      r.onload=(ev)=>setPhotos(prev=>[...prev, ev.target.result]);
-      r.readAsDataURL(f);
+      compressImage(f).then(d=>{ if(d) setPhotos(prev=>[...prev, d]); });
     });
     e.target.value=""; // allow re-selecting the same file(s) again later
   };
@@ -7190,25 +7252,69 @@ export default function App(){
     return [member, ...existingMembers];
   };
 
+  // Fetches each quest's photo separately and merges it in as it arrives.
+  const fillQuestPhotos = async(ids) => {
+    try{
+      const withPhoto = new Set();
+      for(let i=0;i<ids.length;i+=40){
+        const chunk = ids.slice(i,i+40).map(id=>`"${id}"`).join(",");
+        const r = await fetch(`${SUPABASE_URL}/rest/v1/quests?id=in.(${chunk})&photo=not.is.null&select=id`, {headers:sb.h});
+        if(!r.ok) return; // leave placeholders as-is (safe: saves won't overwrite photos)
+        (await r.json()).forEach(x=>withPhoto.add(x.id));
+      }
+      // quests with no photo are fully "loaded" already
+      setQuests(prev=>prev.map(x=>x._pl===false && ids.includes(x.id) && !withPhoto.has(x.id) ? {...x,_pl:true} : x));
+      const todo = [...withPhoto];
+      let next = 0;
+      const worker = async()=>{
+        while(next<todo.length){
+          const id = todo[next++];
+          try{
+            const r = await fetch(`${SUPABASE_URL}/rest/v1/quests?id=eq.${id}&select=id,photo`, {headers:sb.h});
+            if(!r.ok) continue;
+            const row = (await r.json())[0];
+            if(row){
+              buffer[id]=row.photo;
+              if(!flushTimer) flushTimer=setTimeout(flush,400);
+            }
+          }catch(e){}
+        }
+      };
+      let buffer={}, flushTimer=null;
+      const flush=()=>{
+        flushTimer=null;
+        const b=buffer; buffer={};
+        if(Object.keys(b).length) setQuests(prev=>prev.map(x=>(x.id in b)?{...x,photo:b[x.id],_pl:true}:x));
+      };
+      await Promise.all([worker(),worker(),worker(),worker()]);
+      if(flushTimer) clearTimeout(flushTimer);
+      flush();
+    }catch(e){ console.error("photo fill",e); }
+  };
+
   const loadData = async(userId) => {
     setSyncing(true);
     try {
-      const [q,m,b] = await Promise.all([
-        sb.getAll("quests", userId),
+      // Load quests WITHOUT photos first (fast), then fill photos in behind the scenes.
+      const [qLight,m,b] = await Promise.all([
+        sb.getAll("quests", userId, QUEST_LIGHT_COLS),
         sb.getAll("members", userId),
         sb.getMyBoards(userId),
       ]);
+      let lightMode = Array.isArray(qLight);
+      const q = lightMode ? qLight.map(x=>({...x,_pl:false})) : await sb.getAll("quests", userId);
       const questList = Array.isArray(q)?q:[];
       const boardList = Array.isArray(b)?b:[];
       // Also load board quests so shared tab works
       const boardQuestLists = await Promise.all(
-        boardList.map(board=>sb.getBoardQuests(board.id).catch(()=>[]))
+        boardList.map(board=>sb.getBoardQuests(board.id, lightMode).catch(()=>[]))
       );
       const boardQuests = boardQuestLists.flat();
       const allQuests = [...questList, ...boardQuests.filter(bq=>!questList.find(pq=>pq.id===bq.id))];
       setQuests(allQuests);
       setBoards(boardList);
       setSyncing(false);
+      if(lightMode) fillQuestPhotos(allQuests.map(x=>x.id));
       // Ensure current user has a member profile
       const memberList = Array.isArray(m)?m:[];
       const updatedMembers = await ensureUserMember(userId, sb.getUser()?.email||"", memberList);
@@ -7567,7 +7673,7 @@ export default function App(){
 
       <main style={{position:"relative",zIndex:1}}>
         {/* Page transition — remounts with a fresh fade+slide every time the tab changes */}
-        <div key={tab} style={{animation:"pageIn 0.4s cubic-bezier(0.34,1.2,0.64,1) both"}}>
+        <div key={tab} style={{animation:"pageIn 0.22s ease-out both"}}>
         {tab==="quests"&&(
           <div style={{maxWidth:560,margin:"20px auto 0",padding:"0 24px"}}>
             <StatsBar quests={quests}/>
